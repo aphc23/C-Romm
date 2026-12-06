@@ -1,0 +1,463 @@
+import SwiftUI
+import WebKit
+import UIKit
+
+struct BookmarkItem: Identifiable, Codable, Equatable {
+    let id: UUID
+    let title: String
+    let url: String
+
+    init(id: UUID = UUID(), title: String, url: String) {
+        self.id = id
+        self.title = title
+        self.url = url
+    }
+}
+
+struct HistoryItem: Identifiable, Codable, Equatable {
+    let id: UUID
+    let title: String
+    let url: String
+    let date: Date
+
+    init(id: UUID = UUID(), title: String, url: String, date: Date = Date()) {
+        self.id = id
+        self.title = title
+        self.url = url
+        self.date = date
+    }
+}
+
+@MainActor
+final class BrowserTab: NSObject, Identifiable, ObservableObject {
+    let id = UUID()
+    let isPrivate: Bool
+    let webView: WKWebView
+
+    @Published var isHomePage: Bool
+    @Published var title: String = "Trang chủ"
+    @Published var urlString: String = ""
+    @Published var canGoBack: Bool = false
+    @Published var canGoForward: Bool = false
+    @Published var isLoading: Bool = false
+    @Published var estimatedProgress: Double = 0
+    @Published var isDesktopMode: Bool = false
+    @Published var zoomScale: Double = 1.0
+
+    var onOpenNewTab: ((URL, Bool) -> Void)?
+    var onPageVisited: ((String, String) -> Void)?
+
+    private var observations: [NSKeyValueObservation] = []
+    private var adBlockEnabled: Bool
+
+    var isSecure: Bool {
+        urlString.lowercased().hasPrefix("https://")
+    }
+
+    var displayHost: String {
+        if isHomePage || urlString.isEmpty { return "" }
+        guard let host = URL(string: urlString)?.host else { return urlString }
+        return host.hasPrefix("www.") ? String(host.dropFirst(4)) : host
+    }
+
+    init(
+        initialURL: URL? = nil,
+        isPrivate: Bool = false,
+        adBlockEnabled: Bool = true,
+        customDomains: [String] = []
+    ) {
+        self.isPrivate = isPrivate
+        self.adBlockEnabled = adBlockEnabled
+        self.isHomePage = (initialURL == nil)
+
+        let config = WKWebViewConfiguration()
+        config.websiteDataStore = isPrivate ? .nonPersistent() : .default()
+        config.allowsInlineMediaPlayback = true
+        config.allowsPictureInPictureMediaPlayback = true
+        config.mediaTypesRequiringUserActionForPlayback = []
+
+        self.webView = WKWebView(frame: .zero, configuration: config)
+        self.webView.allowsBackForwardNavigationGestures = true
+
+        super.init()
+
+        self.webView.navigationDelegate = self
+        self.webView.uiDelegate = self
+
+        // Kéo xuống để tải lại trang (Pull-to-Refresh)
+        let refreshControl = UIRefreshControl()
+        refreshControl.addTarget(self, action: #selector(handlePullToRefresh(_:)), for: .valueChanged)
+        self.webView.scrollView.refreshControl = refreshControl
+
+        applyAdBlock(enabled: adBlockEnabled, customDomains: customDomains)
+        setupObservers()
+
+        if let url = initialURL {
+            load(url: url)
+        }
+    }
+
+    @objc private func handlePullToRefresh(_ sender: UIRefreshControl) {
+        webView.reload()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.7) {
+            sender.endRefreshing()
+        }
+    }
+
+    private func setupObservers() {
+        observations = [
+            webView.observe(\.title, options: [.new]) { [weak self] wv, _ in
+                Task { @MainActor in
+                    guard let self, !self.isHomePage else { return }
+                    let t = wv.title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                    self.title = t.isEmpty ? (wv.url?.host ?? "Tab mới") : t
+                }
+            },
+            webView.observe(\.url, options: [.new]) { [weak self] wv, _ in
+                Task { @MainActor in
+                    guard let self, !self.isHomePage else { return }
+                    self.urlString = wv.url?.absoluteString ?? ""
+                }
+            },
+            webView.observe(\.canGoBack, options: [.new]) { [weak self] wv, _ in
+                Task { @MainActor in self?.canGoBack = wv.canGoBack }
+            },
+            webView.observe(\.canGoForward, options: [.new]) { [weak self] wv, _ in
+                Task { @MainActor in self?.canGoForward = wv.canGoForward }
+            },
+            webView.observe(\.isLoading, options: [.new]) { [weak self] wv, _ in
+                Task { @MainActor in self?.isLoading = wv.isLoading }
+            },
+            webView.observe(\.estimatedProgress, options: [.new]) { [weak self] wv, _ in
+                Task { @MainActor in self?.estimatedProgress = wv.estimatedProgress }
+            }
+        ]
+    }
+
+    func applyAdBlock(enabled: Bool, customDomains: [String] = []) {
+        self.adBlockEnabled = enabled
+        let ucc = webView.configuration.userContentController
+        ucc.removeAllContentRuleLists()
+        ucc.removeAllUserScripts()
+
+        guard enabled else { return }
+
+        let script = WKUserScript(
+            source: AdBlockEngine.antiPopupScriptSource,
+            injectionTime: .atDocumentStart,
+            forMainFrameOnly: false
+        )
+        ucc.addUserScript(script)
+
+        AdBlockEngine.shared.compileRules(customDomains: customDomains) { [weak self] ruleList in
+            guard let self, self.adBlockEnabled, let ruleList else { return }
+            self.webView.configuration.userContentController.add(ruleList)
+        }
+    }
+
+    func load(input: String) {
+        let trimmed = input.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+
+        if let directURL = parseURL(from: trimmed) {
+            load(url: directURL)
+        } else {
+            let encoded = trimmed.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? trimmed
+            if let searchURL = URL(string: "https://www.google.com/search?q=\(encoded)") {
+                load(url: searchURL)
+            }
+        }
+    }
+
+    func load(url: URL) {
+        isHomePage = false
+        webView.load(URLRequest(url: url))
+    }
+
+    func goHome() {
+        webView.stopLoading()
+        isHomePage = true
+        title = "Trang chủ"
+        urlString = ""
+    }
+
+    func toggleDesktopMode() {
+        isDesktopMode.toggle()
+        if isDesktopMode {
+            webView.customUserAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15"
+        } else {
+            webView.customUserAgent = nil
+        }
+        if !isHomePage {
+            webView.reload()
+        }
+    }
+
+    func adjustZoom(delta: Double) {
+        zoomScale = min(max(zoomScale + delta, 0.7), 1.6)
+        applyZoom()
+    }
+
+    func resetZoom() {
+        zoomScale = 1.0
+        applyZoom()
+    }
+
+    func applyZoom() {
+        let percent = Int(round(zoomScale * 100))
+        webView.evaluateJavaScript("document.documentElement.style.zoom = '\(percent)%'")
+    }
+
+    func findInPage(_ text: String, backwards: Bool = false) {
+        let query = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !query.isEmpty, !isHomePage else { return }
+        let config = WKFindConfiguration()
+        config.backwards = backwards
+        config.caseSensitive = false
+        config.wraps = true
+        webView.find(query, configuration: config) { _ in }
+    }
+
+    private func parseURL(from text: String) -> URL? {
+        if text.contains(" ") { return nil }
+        if text.lowercased().hasPrefix("http://") || text.lowercased().hasPrefix("https://") {
+            return URL(string: text)
+        }
+        if text.contains(".") {
+            return URL(string: "https://\(text)")
+        }
+        return nil
+    }
+}
+
+extension BrowserTab: WKNavigationDelegate, WKUIDelegate {
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        if zoomScale != 1.0 {
+            applyZoom()
+        }
+        guard !isPrivate, !isHomePage, let url = webView.url?.absoluteString, !url.isEmpty else { return }
+        let pageTitle = webView.title?.isEmpty == false ? webView.title! : (webView.url?.host ?? url)
+        onPageVisited?(pageTitle, url)
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        createWebViewWith configuration: WKWebViewConfiguration,
+        for navigationAction: WKNavigationAction,
+        windowFeatures: WKWindowFeatures
+    ) -> WKWebView? {
+        guard let url = navigationAction.request.url else { return nil }
+
+        // Chặn popup nhảy tab không phải do người dùng bấm trực tiếp
+        if adBlockEnabled && navigationAction.navigationType != .linkActivated {
+            return nil
+        }
+
+        onOpenNewTab?(url, isPrivate)
+        return nil
+    }
+}
+
+@MainActor
+final class BrowserManager: ObservableObject {
+    @Published var tabs: [BrowserTab] = []
+    @Published var activeTabID: UUID = UUID()
+    @Published var adBlockEnabled: Bool = true
+    @Published var bookmarks: [BookmarkItem] = []
+    @Published var history: [HistoryItem] = []
+    @Published var customBlockedDomains: [String] = []
+
+    private let bookmarksKey = "lite_browser_bookmarks_v2"
+    private let historyKey = "lite_browser_history_v2"
+    private let customBlockKey = "lite_browser_custom_block_v2"
+
+    var activeTab: BrowserTab {
+        tabs.first(where: { $0.id == activeTabID }) ?? tabs[0]
+    }
+
+    init() {
+        loadSavedData()
+        AdBlockEngine.shared.compileRules(customDomains: customBlockedDomains) { _ in }
+        let firstTab = createTabInstance(url: nil, isPrivate: false)
+        tabs = [firstTab]
+        activeTabID = firstTab.id
+    }
+
+    @discardableResult
+    func addTab(url: URL? = nil, isPrivate: Bool = false) -> BrowserTab {
+        let tab = createTabInstance(url: url, isPrivate: isPrivate)
+        tabs.append(tab)
+        activeTabID = tab.id
+        return tab
+    }
+
+    func closeTab(_ tab: BrowserTab) {
+        tabs.removeAll { $0.id == tab.id }
+        if tabs.isEmpty {
+            addTab(isPrivate: false)
+        } else if activeTabID == tab.id {
+            activeTabID = tabs.last!.id
+        }
+    }
+
+    func closeAllTabs(isPrivate: Bool) {
+        tabs.removeAll { $0.isPrivate == isPrivate }
+        if tabs.isEmpty {
+            addTab(isPrivate: false)
+        } else if !tabs.contains(where: { $0.id == activeTabID }) {
+            activeTabID = tabs.last!.id
+        }
+    }
+
+    func toggleAdBlock() {
+        adBlockEnabled.toggle()
+        for tab in tabs {
+            tab.applyAdBlock(enabled: adBlockEnabled, customDomains: customBlockedDomains)
+        }
+        if !activeTab.isHomePage {
+            activeTab.webView.reload()
+        }
+    }
+
+    func addCustomDomain(_ raw: String) -> Bool {
+        guard let clean = AdBlockEngine.shared.sanitizeDomain(raw),
+              !customBlockedDomains.contains(clean) else {
+            return false
+        }
+        customBlockedDomains.insert(clean, at: 0)
+        saveCustomDomains()
+        recompileAdBlockForAllTabs()
+        return true
+    }
+
+    func removeCustomDomain(at offsets: IndexSet) {
+        customBlockedDomains.remove(atOffsets: offsets)
+        saveCustomDomains()
+        recompileAdBlockForAllTabs()
+    }
+
+    private func recompileAdBlockForAllTabs() {
+        AdBlockEngine.shared.compileRules(customDomains: customBlockedDomains, forceRecompile: true) { [weak self] _ in
+            guard let self else { return }
+            for tab in self.tabs {
+                tab.applyAdBlock(enabled: self.adBlockEnabled, customDomains: self.customBlockedDomains)
+            }
+            if !self.activeTab.isHomePage {
+                self.activeTab.webView.reload()
+            }
+        }
+    }
+
+    func toggleBookmarkForActiveTab() {
+        let currentURL = activeTab.urlString
+        guard !currentURL.isEmpty, !activeTab.isHomePage else { return }
+
+        if let idx = bookmarks.firstIndex(where: { $0.url == currentURL }) {
+            bookmarks.remove(at: idx)
+        } else {
+            bookmarks.insert(BookmarkItem(title: activeTab.title, url: currentURL), at: 0)
+        }
+        saveBookmarks()
+    }
+
+    func isCurrentPageBookmarked() -> Bool {
+        !activeTab.isHomePage && bookmarks.contains(where: { $0.url == activeTab.urlString })
+    }
+
+    func deleteBookmark(at offsets: IndexSet) {
+        bookmarks.remove(atOffsets: offsets)
+        saveBookmarks()
+    }
+
+    func clearHistory() {
+        history.removeAll()
+        UserDefaults.standard.removeObject(forKey: historyKey)
+    }
+
+    func clearAllWebsiteData() {
+        let types = WKWebsiteDataStore.allWebsiteDataTypes()
+        WKWebsiteDataStore.default().removeData(ofTypes: types, modifiedSince: .distantPast) {}
+        clearHistory()
+    }
+
+    private func createTabInstance(url: URL?, isPrivate: Bool) -> BrowserTab {
+        let tab = BrowserTab(
+            initialURL: url,
+            isPrivate: isPrivate,
+            adBlockEnabled: adBlockEnabled,
+            customDomains: customBlockedDomains
+        )
+        tab.onOpenNewTab = { [weak self] targetURL, privateMode in
+            self?.addTab(url: targetURL, isPrivate: privateMode)
+        }
+        tab.onPageVisited = { [weak self] title, visitedURL in
+            self?.recordHistory(title: title, url: visitedURL)
+        }
+        return tab
+    }
+
+    private func recordHistory(title: String, url: String) {
+        if history.first?.url == url { return }
+        history.insert(HistoryItem(title: title, url: url), at: 0)
+        if history.count > 100 {
+            history = Array(history.prefix(100))
+        }
+        if let data = try? JSONEncoder().encode(history) {
+            UserDefaults.standard.set(data, forKey: historyKey)
+        }
+    }
+
+    private func saveBookmarks() {
+        if let data = try? JSONEncoder().encode(bookmarks) {
+            UserDefaults.standard.set(data, forKey: bookmarksKey)
+        }
+    }
+
+    private func saveCustomDomains() {
+        UserDefaults.standard.set(customBlockedDomains, forKey: customBlockKey)
+    }
+
+    private func loadSavedData() {
+        if let bData = UserDefaults.standard.data(forKey: bookmarksKey),
+           let decoded = try? JSONDecoder().decode([BookmarkItem].self, from: bData) {
+            bookmarks = decoded
+        }
+        if let hData = UserDefaults.standard.data(forKey: historyKey),
+           let decoded = try? JSONDecoder().decode([HistoryItem].self, from: hData) {
+            history = decoded
+        }
+        if let savedDomains = UserDefaults.standard.stringArray(forKey: customBlockKey) {
+            customBlockedDomains = savedDomains
+        }
+    }
+}
+
+struct WebViewContainer: UIViewRepresentable {
+    let webView: WKWebView
+
+    func makeUIView(context: Context) -> UIView {
+        let container = UIView()
+        container.backgroundColor = .systemBackground
+        attach(webView, to: container)
+        return container
+    }
+
+    func updateUIView(_ uiView: UIView, context: Context) {
+        if uiView.subviews.first !== webView {
+            uiView.subviews.forEach { $0.removeFromSuperview() }
+            attach(webView, to: uiView)
+        }
+    }
+
+    private func attach(_ wv: WKWebView, to container: UIView) {
+        wv.removeFromSuperview()
+        wv.translatesAutoresizingMaskIntoConstraints = false
+        container.addSubview(wv)
+        NSLayoutConstraint.activate([
+            wv.topAnchor.constraint(equalTo: container.topAnchor),
+            wv.bottomAnchor.constraint(equalTo: container.bottomAnchor),
+            wv.leadingAnchor.constraint(equalTo: container.leadingAnchor),
+            wv.trailingAnchor.constraint(equalTo: container.trailingAnchor)
+        ])
+    }
+}
